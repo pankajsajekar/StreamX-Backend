@@ -1,0 +1,9 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(git credential-cache *)",
+      "Bash(rm -f ~/.git-credentials)",
+      "Bash(git config *)"
+    ]
+  }
+}

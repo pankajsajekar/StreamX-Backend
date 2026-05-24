@@ -12,14 +12,19 @@ How it works:
     We query DB for the last 5 segments → build an HLS playlist
     with signed Supabase Storage URLs → client fetches .ts files directly.
 
-  FFmpeg push command (run this on your machine or OBS custom output):
+  FFmpeg push command (raw HTTP POST per segment — matches the raw-body ingest):
     ffmpeg -re -i your_video.mp4 \
       -c:v libx264 -preset veryfast -b:v 2000k \
       -c:a aac -b:a 128k \
       -f segment \
       -segment_time 6 \
       -segment_format mpegts \
+      -method POST \
       "http://localhost:8000/live/ingest/STREAM_ID/segment?filename=seg_%03d.ts"
+
+  Manual test with curl (one segment):
+    curl -X POST --data-binary @seg_000.ts \
+      "http://localhost:8000/live/ingest/STREAM_ID/segment?filename=seg_000.ts"
 
   Supabase table required:
     CREATE TABLE live_segments (
@@ -40,8 +45,8 @@ How it works:
     );
 """
 
-from fastapi import APIRouter, UploadFile, File, HTTPException, Query
-from fastapi.responses import PlainTextResponse, JSONResponse
+from fastapi import APIRouter, Request, HTTPException, Query
+from fastapi.responses import PlainTextResponse
 from services.supabase_client import get_supabase
 from services.storage import get_signed_url, upload_file
 from models.schemas import StreamCreate
@@ -117,19 +122,22 @@ async def update_stream_status(stream_id: str, status: str = Query(..., pattern=
 @router.post("/ingest/{stream_id}/segment")
 async def ingest_segment(
     stream_id: str,
-    file: UploadFile = File(...),
+    request: Request,
     filename: str = Query(None),
 ):
     """
     Receive a .ts segment from FFmpeg and store it in Supabase Storage.
 
-    FFmpeg sends multipart/form-data with the segment file.
-    We name it by timestamp so segments stay ordered.
+    Body is the raw segment bytes (FFmpeg's segment muxer + -method POST sends
+    each .ts as a plain HTTP POST body — not multipart). For curl tests use
+    --data-binary @seg.ts.
     """
     seg_name = filename or f"{int(time.time() * 1000)}.ts"
+    if not seg_name.endswith(".ts"):
+        raise HTTPException(status_code=400, detail="Segment filename must end in .ts")
     storage_path = f"live/{stream_id}/{seg_name}"
 
-    data = await file.read()
+    data = await request.body()
     if not data:
         raise HTTPException(status_code=400, detail="Empty segment")
 
@@ -163,17 +171,21 @@ async def get_live_manifest(stream_id: str):
     """
     sb = get_supabase()
 
-    # Get total segment count for this stream (for media sequence)
+    # Get total segment count for this stream (for media sequence).
+    # Only .ts rows count — leftover MP4 rows from manual inserts must not
+    # poison the playlist (an MP4 cannot be played as an HLS v3 segment).
     all_segments_result = sb.table("live_segments") \
         .select("id", count="exact") \
         .eq("stream_id", stream_id) \
+        .like("segment_name", "%.ts") \
         .execute()
     total_segments = all_segments_result.count or 0
 
-    # Fetch last N segments (oldest first for correct playback order)
+    # Fetch last N .ts segments (oldest first for correct playback order)
     result = sb.table("live_segments") \
         .select("segment_path, segment_name, created_at") \
         .eq("stream_id", stream_id) \
+        .like("segment_name", "%.ts") \
         .order("created_at", desc=True) \
         .limit(LIVE_WINDOW) \
         .execute()
@@ -213,6 +225,64 @@ async def get_live_manifest(stream_id: str):
             "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
             "Access-Control-Allow-Headers": "Content-Type, Range",
         },
+    )
+
+
+# ─── Playback discovery (frontend calls this first) ──────────────────────────
+
+@router.get("/{stream_id}/playback")
+async def get_playback_info(stream_id: str):
+    """
+    Tell the frontend HOW to play this stream.
+
+    Returns one of:
+      { "type": "hls", "url": "/live/<id>/playlist.m3u8", "isLive": true }
+        — when the stream has real .ts segments (FFmpeg is pushing or has pushed)
+
+      { "type": "mp4", "url": "<signed Supabase URL>", "isLive": false }
+        — when the source is a single MP4 file (VOD case, no segmentation done)
+
+    The frontend should branch on `type` / `isLive`:
+      hls  → feed `url` to hls.js
+      mp4  → set `<video>.src = url` directly (native Range request playback)
+    """
+    sb = get_supabase()
+
+    # 1. Real HLS? Check for any .ts segment row.
+    ts_check = sb.table("live_segments") \
+        .select("id", count="exact") \
+        .eq("stream_id", stream_id) \
+        .like("segment_name", "%.ts") \
+        .limit(1) \
+        .execute()
+
+    if (ts_check.count or 0) > 0:
+        return {
+            "type": "hls",
+            "url": f"/live/{stream_id}/playlist.m3u8",
+            "isLive": True,
+        }
+
+    # 2. Fall back: is there a single MP4 registered for this stream?
+    mp4_row = sb.table("live_segments") \
+        .select("segment_path") \
+        .eq("stream_id", stream_id) \
+        .like("segment_name", "%.mp4") \
+        .order("created_at", desc=True) \
+        .limit(1) \
+        .execute()
+
+    if mp4_row.data:
+        signed_url = await get_signed_url(mp4_row.data[0]["segment_path"], expires_in=3600)
+        return {
+            "type": "mp4",
+            "url": signed_url,
+            "isLive": False,
+        }
+
+    raise HTTPException(
+        status_code=404,
+        detail="No playback source for this stream — no .ts segments or MP4 found.",
     )
 
 
